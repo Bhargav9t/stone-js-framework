@@ -1,5 +1,139 @@
 # Changelog
 
+## 0.8.21
+
+### Patch Changes
+
+- e9335f1: fix(node-http-adapter,use-react): the address an application declares is the address that is bound, announced and crawled
+
+  Reported on the website, whose server declares `@NodeHttp({ default: true, url: 'http://127.0.0.1:8080' })`: the address "is not taken into account". The declaration itself was honoured (a built server bound exactly `127.0.0.1`), so the report is not about the blueprint. It is about what happens around the bound address, and three places did not follow it.
+
+  **`stone build --ssg` crawled `localhost` whatever the server declared.** The crawler took the port from the server's announcement and the host from `stone.adapter.url` in the CLI's own blueprint. The CLI never evaluates the application and its current adapter is the console one, so that value is always the default `http://localhost:8080`. A server bound to `127.0.0.1` was therefore crawled at `localhost:<port>`, which is `::1` first on an IPv6-first machine where nothing listens: the build failed with `fetch failed` against a healthy server. Measured on the website with `NODE_OPTIONS=--no-network-family-autoselection`, which removes the second chance on the other address family: `SSG failed to reach the SSR server at http://localhost:8123/blog`, and after the fix 138 routes pre-rendered against `127.0.0.1:8123`. The crawler now reads the whole announcement (scheme, host, port), through terminal colour codes, IPv6 brackets and a protocol-default port. The CLI default remains only as the fallback for a server that announces nothing.
+
+  **An IPv6 address could not be declared.** `new URL('http://[::1]:8080').hostname` is `[::1]`, and the brackets went to `server.listen`, which asked `getaddrinfo` to resolve a host called `[::1]`: the application died at start with `ENOTFOUND`. The same brackets kept `[::]` from being recognised as "every interface". `HOST=::` and `HOST=::1` were read and silently changed nothing, because a URL's `hostname` setter ignores an unbracketed IPv6 address.
+
+  **The announcement did not say where the server answers.** Port `0` ("any free port") was announced as `:0`. A server bound to `0.0.0.0` (what `PORT` alone selects) was announced as `localhost`, which is not reachable where `localhost` is `::1` first, since `0.0.0.0` answers IPv4 only: it now says `127.0.0.1`. And the scheme came from the URL rather than from `isSsl`, so a URL written `https:` on a plain server announced `https://`.
+
+  Not changed, by design: `stone dev` and `stone preview` for a React application run Vite's own servers, not the Node adapter, so `url` does not apply to them. They are configured under `vite.server` and `vite.preview` in `stone.config.mjs`. The README of the adapter now says so, next to the rules for where the server listens (a declaration wins, `PORT` and `HOST` apply only to the default).
+
+  Behavioural tests open real sockets (a declared IPv4 address, IPv6 literals, port 0, the wildcard, the scheme) and the crawl test runs a real server, a real child process and a real `fetch` with the second address family disabled. Each fails on the previous code.
+
+- e9335f1: fix(node-http-adapter,use-react): a declared url always wins, https means https, and a silent server can still be pre-rendered
+
+  Three anomalies left over from the declared-address work, each reproduced against the previous code and each now pinned by a test that opens real sockets.
+
+  **`PORT` overrode an explicit `url` that spelled the default.** The adapter told "declared" from "defaulted" by comparing the value with `http://localhost:8080`, so an application that wrote `url: 'http://localhost:8080'` said exactly what it meant and was overruled by `PORT` and `HOST` anyway. The default is no longer written in the blueprint: a `url` that is there is a declaration, whatever it spells, and the adapter resolves `http://localhost:8080` (and `PORT`, `HOST`) only when there is none. It holds on both paths (`@NodeHttp({ url })` and `blueprint.set('stone.adapter.url', ...)` in a configuration hook). The documented default does not change, and an application that declares nothing behaves as before: `PORT` alone still binds every interface. `url` is now typed optional on `NodeHttpAdapterAdapterConfig`, and `resolveListenUrl` takes `string | undefined` (`undefined` meaning nothing declared). A `url` written as `undefined` declares nothing, so `url: process.env.PUBLIC_URL` leaves the platform in charge where the variable is not set.
+
+  **An `https` url without `isSsl` served plain HTTP, silently.** Whoever followed the URL got a protocol error from a server that looked healthy, with nothing in any log. When `isSsl` is not set, an `https` URL now makes the server TLS if `server` holds the material for it (`key` and `cert`, a `pfx`, a `SNICallback` or a `secureContext`). Without that material the server stays plain HTTP, as before, because the URL may be the public address of a server behind a proxy that terminates TLS, and it logs one warning at start saying so and how to get HTTPS. An explicit `isSsl: false` with an `https` URL logs the same warning, and an explicit `isSsl` still decides in both directions. The announcement keeps saying the scheme the server really speaks.
+
+  **`printUrls: false` and `stone build --ssg`.** The adapter already kept its word when `printUrls` was `false` (a test now pins it). What broke was the build: it learns where to crawl from the announcement, so a silent application made it wait out its timeout and then crawl the CLI's own default `http://localhost:8080`, which is not where the application declared itself to be. The same happened to an application left at the default log level, which only shows errors, and so never printed the line at all. `stone build --ssg` now starts the server it crawls with `STONE_PRINT_URLS=true` in that process's environment, and the adapter writes the announcement to the standard output when it is asked that way, whatever `printUrls` and the log level say. Nothing else changes: the same application started any other way stays as silent as it was written. Checked end to end on a real application declaring `printUrls: false` and `url: 'http://127.0.0.1:0'` at the default log level: 307 ms, route pre-rendered against the address the server chose.
+
+  Behaviour an existing application can notice, and it is only these: an application that writes `url: 'http://localhost:8080'` (or any `getString('BASE_URL', 'http://localhost:8080')` fallback) is no longer moved by `PORT` and `HOST`, which is the point of declaring it; an application that wrote an `https` URL, left `isSsl` unset and put a key and a certificate in `server` now serves HTTPS instead of ignoring them.
+
+  Also in use-react, with no behaviour change: the lazy-pages generation asked the CLI whether the project is declarative once per export of every view, and each answer reads and parses the files of the application. The answer does not depend on the view or the export, so it is now asked once, and only when there is a view to read.
+
+- 6e7d350: fix(use-react): excluded-module removal only rewrites code, never the text that mentions it
+
+  `removeImportsVitePlugin` removes the imports of the modules listed in `browser.excludedModules` and rewrites every use of what they imported (`Http.get()` becomes `{}`, `new Http()` becomes `{}`, a bare `Http` becomes `{}`). It did so with regular expressions over the raw source, so it also rewrote text that only _names_ a removed identifier: a string (`'see Http.get() for details'` turned into `'see {} for details'`), the text of a template literal, a comment, a regular expression, JSX text. A documentation page that shows code samples came out with its samples gutted, and a sample that included an `import ... from` line had that line deleted and every identifier it declared rewritten across the whole file.
+
+  The plugin now asks the parser what is code. Strings, the text of template literals (not the `${ ... }` expressions inside them, which are code and are still rewritten), regular expression bodies, comments and JSX text, attribute strings included, are set aside before the rewrite and put back, byte for byte, after it. Module specifiers stay readable to the rewrite, so the import and the dynamic `import('module')` are removed as before.
+
+  For code, the output is the one it always was. Over 920 real source files of this repository, each treating every `@stone-js/*`, `react`, `vite` and `node:` import as excluded, the output is identical to the previous implementation's once the text of strings, templates, comments and JSX is made neutral. One thing does change for code: a call whose string argument holds a `)` (`Http.get('/a)b')`) used to be cut at that parenthesis and left a stray `b')`. It is now replaced whole.
+
+  A file that does not parse is left as it is and a warning names it, rather than rewritten from a guess about what is code. A file that imports none of the excluded modules is not parsed at all.
+
+  `@stone-js/cli` gains `maskNonCode(source, fileName)`, which returns the source with everything that is not code replaced by placeholders, and a `restore` function that puts the text back. It is what the plugin uses, and a build plugin that rewrites source text can use it the same way. It reads the file with the `typescript` parser the CLI already depends on, so no dependency is added.
+
+- 6e7d350: fix(use-react): excluded-module removal reads every form of import, and the extent of every call, from the syntax tree
+
+  `removeImportsVitePlugin`, which removes the modules of `browser.excludedModules` from the browser bundle, found imports and calls with regular expressions over the source. Three shapes of code defeated them, and each one broke the browser build or the page at run time.
+
+  - **A namespace import crashed the plugin.** `import * as All from 'mod'` recorded the whole clause, `* as All`, as the name to rewrite, and the plugin threw `Invalid regular expression: /new\s+* as All.../`. The import is now removed and `All` is rewritten like any other removed name (`All.method()`, `All.value`, a bare `All`, `@All.Dec()`).
+  - **An aliased import left its uses behind.** `import { Another as Renamed } from 'mod'` recorded `Another`, so the import was deleted and `Renamed.create()` stayed, a ReferenceError in the browser. A name `Another` that the file never had was rewritten instead. The local name, `Renamed`, is now the one that is recorded and rewritten, and the name it was exported under is not touched. The same goes for `import Default, { A as B }`, `import Default, * as NS`, and a file with several import statements of the same module: the plugin kept only the names of the last named import, so the first one's uses stayed.
+  - **A dynamic import was cut at its first `)`.** `import('mod').then(() => {})` left `{} => {})`, a syntax error. The call and everything chained to it (`.then(...)`, `.catch(...)`, `.finally(...)`, `?.`, `.default`, parentheses) are now replaced whole by `{}`, the value the plugin gives any removed call. `await`, `return`, an assignment stay around it. Where a bare `{}` would be read as a block, the replacement is written to parse: `() => import('mod')` becomes `() => ({})`, and a statement that starts with it and goes on (`import('mod').then(a) || b()`) becomes `0, {} || b()`.
+
+  The same reading removes the forms the plugin used to leave in place: `import 'mod'` (a side-effect import), and `import Default, { A }` or `import Default, * as NS`, which the old pattern did not match. A bare `import('mod')` with nothing chained to it is replaced too, and a file that only has a dynamic import of a removed module is now rewritten. An `import type` is left alone, since it is erased with the types before the bundler sees it; `import { type X, Y }` is removed and `Y` rewritten, `X` is not.
+
+  Found on the way, in the same code, and fixed with it:
+
+  - A call whose arguments hold parentheses was cut at the first `)`, like the dynamic import: `Http.get(url(a(b)))` came out `{}))`, `new Http(opts(1))` came out `{})`, a decorator `@Dec({ a: f(1) })` left `)`. Calls are now replaced whole, and the parentheses are counted on code only (strings, templates, comments and JSX text are already set aside).
+  - A bare decorator (`@Dec`, no parentheses) of a removed module became `@{}`, a syntax error. It is removed like `@Dec()`.
+  - A name was also matched at the end of another one: `MyHttp.get()` became `My{}`, `$x.go()` became `${}`. A name is now matched as a whole identifier, `$` included, and a name that holds `$` no longer breaks the pattern.
+  - A module given as a string was used as a regular expression (`'a.b'` matched `aXb`), and one given as a `RegExp` had to match between two quotes. A string now names a module exactly, and a `RegExp` must match the whole name of the module.
+
+  Four more shapes produced code that did not parse, or rewrote a name that was not an import. They are fixed in the same reading:
+
+  - **A removed name used as a type came out as `{}<A, B>`.** `next: Next<A, B>`, `x: Removed`, `x as Removed`, `typeof Removed`, `ReturnType<typeof NS.make>`, `NS.Type<string>`: the whole type reference, type arguments included, is now `{}`. A removed name in an `implements` clause, or in the `extends` clause of an interface, is dropped (the clause goes when nothing is left, a comma goes with the name it followed). A class that `extends` a removed base keeps `extends {}`, as it always did. A plain import that is only used as a type stays harmless.
+  - **A removed call at the start of a statement left `{}` and a chain behind it.** `process\n  .on('exit', done)` came out `{}\n  .on('exit', done)`, which does not parse. The chain that hangs on the call now goes with it (`.on(...)`, `[i]`, `(...)`, `!`) and the statement becomes `{}`; when the statement goes on after the chain it becomes `0, {} || fallback()`, which cannot join the line before it. An arrow function whose body is such a call stays a function that returns a value. A statement that is the body of an `if`, an `else`, a `do` or a loop takes its own semicolon with it, so `if (a) x.go(); else y()` does not become `if (a) {}; else y()`.
+  - **A property or a method named like a removed import was rewritten.** With `join` imported from `node:path`, `list.join(',')` and `async join () {}` became `list.{}` and `async {} ()`. A name is now rewritten only where it is read: a property after a dot, a member or key in a declaration, a label, an enum member and the key of a destructuring pattern are not references, and a name that a parameter, a variable, a function, a class or a `catch` binding declares again around the use is another binding. A shorthand property `{ join }` does read the binding and becomes `{ join: {} }`. A JSX tag (`<Removed />`) is left as it is.
+  - **`export { X } from 'mod'`, `export { X }` of a removed name and `export * from 'mod'` were left alone or broken.** A re-export of a removed module and the export of a name a removed import brought in become `export const X = {}`, so a file that imports `X` from the barrel still builds and gets the same value a removed call gets. `export * from 'mod'` is dropped, a type-only export stays.
+
+  A rewrite that does not parse is never returned: the plugin warns and leaves the file as it was, as it does for a file that does not parse.
+
+  For code that holds none of these shapes, the output is what it always was, byte for byte: the plugin's characterization cases are untouched, apart from three pins that recorded the defects above (an aliased import, a dynamic import with `.then`, a mocked file). Over the 996 real source files of this repository that import a `@stone-js/*`, `react`, `vite` or `node:` module (each treated as excluded), the old plugin produced output that does not parse for 472 of them and the new one for none; 524 outputs differ, 472 of them from an old output that did not parse, 41 from valid to valid (an `implements {}` clause dropped, a `'../options/{}'` module path that the old pattern corrupted, an `import('x')` the old pattern missed) and 11 from a file left alone to a file with the re-export of a removed module replaced. None went from valid to invalid.
+
+  `@stone-js/cli` gains `removeModuleImports(source, fileName, isRemoved)`, which does all of the above on the syntax tree, and `parseSource`, the clean parse that `maskNonCode` and `findClassDecoratorNames` already shared. It reads the file with the `typescript` parser the CLI already depends on, so no dependency is added. It returns the source itself when there is nothing to remove, and `undefined` for a file that does not parse or whose rewrite would not.
+
+- 7bf6614: fix(cli): `stone list` and a mistyped command return when the application has no console adapter
+
+  In an application that declares only an HTTP adapter (the official service starters, with or without any plugin installed), `stone list` never returned, and neither did `stone <anything it does not know>`. Both build the application and run `.stone/console.mjs`, an entry that asks for the console platform. When no declared adapter matches the platform asked for, the kernel keeps the application's only adapter (or its default one), so the entry started the application's HTTP server and waited on it for good. The React starters hang the same way, because their default adapter is the HTTP one.
+
+  The console entry now checks which adapter was selected. When it is not the console adapter, it behaves as a console with no commands would: `--help` (what `stone list` runs) prints that the application has no console adapter and how to add one, and exits 0; any other command prints the same reason and exits 1. Nothing of the application is started. An application that does declare a console adapter is unchanged. The kernel's choice of adapter is untouched, so an application that relies on the default adapter keeps it everywhere else.
+
+  The CLI's own entry (`consoleIndexFile`) and the React one (`reactConsoleEntryPointTemplate`) carry the same check. A project whose sources have not changed since the last run keeps the `.stone/console.mjs` generated by the previous version until `stone cache-clear` or the next change to its sources.
+
+  The new tests run the entry as the CLI generates it, next to a real application with real adapters, with a deadline on the process: an HTTP-only application, a mistyped command, and an application with a console adapter and a command of its own (which must still list and run). The React entry is built by Vite, as `stone list` builds it, then run. Before the change the first two hung until the deadline (or crashed in the browser adapter, for the React fixture).
+
+- 389ef14: fix(use-react): an error raised at the adapter is answered by what the request asked for, with its own status
+
+  In an application that mixes `@UseReact()` with controllers, an error raised before the kernel is reached (a body that is not valid JSON, a body over the limit, an encoding the adapter cannot read, an error thrown by an adapter middleware) was answered by the adapter error handler `@UseReact()` registers, and it got two things wrong. It always rendered the HTML error page, so an API client sending `{bad` with `accept: application/json` got `500 text/html`. And it read the status from `error.statusCode` only, while the Node adapter puts the status of a body error on the cause (`error.cause.status`), so a 400 or a 413 became a 500. An application without `@UseReact()` answers 400 for the same request.
+
+  The handler now decides the way the server's response hook does, with the same rule (one function, kept with the server code and not exported). A client that prefers JSON, or that states no preference and sends a JSON body or is an XMLHttpRequest, gets `{ "error": ... }`. A browser, a crawler and a bare `curl` still get the error page. A client error keeps its message ("Failed to parse the request body: ..."), and a server error never says more than "Internal Server Error", because a message can name a host or a table. The error is still logged, with its stack.
+
+  The status is read where the platform adapters read it: `error.cause.status`, `error.cause.statusCode`, then `error.statusCode`, else 500. A number that is not an error status (200, 302, 1000) is no longer passed to the platform.
+
+  Both error paths, this handler and the server's response hook, now add `Vary: Accept` to an error response whose representation depended on `Accept`, next to what the response already varies on, so a cache cannot hand one client's JSON to a browser asking for the same URL. A page that renders, a successful answer and an error answered without reading the request are left alone. When `Accept` states no preference the rule also reads `Content-Type` and `X-Requested-With`, and `Vary` lists `Accept` only.
+
+  The new tests boot the fixture mixed application on a real `node:http` server and send raw requests (malformed body, oversized body, unsupported `Content-Encoding`, an adapter middleware that throws), then check status, `content-type`, `Vary` and body for each kind of client.
+
+- 5b27e08: fix(use-react): a client that asks for JSON keeps the JSON of its errors
+
+  In an application that mixes `@UseReact()` with controllers, every 4xx and 5xx response was replaced by the HTML error page, whatever the request asked for. A controller's 422 listing the invalid fields, a JSON 404 or a 500 the controller chose to report all reached an API client as an HTML document: the status survived, the explanation did not. The blog starter "isomorphic-validation" shows it as soon as `@UseReact()` and a page are added to it: `POST /tasks` with `{"title":5}` and `accept: application/json` answered `422 text/html` instead of the JSON its error handler built.
+
+  The error page now replaces an error response only for a client that wants a page. Does the client want JSON? In order: an `Accept` header that prefers JSON to HTML says yes, one that prefers HTML says no, and when it states no preference (no header, or `*/*`) a request that sends a JSON body or is an XMLHttpRequest says yes. A browser navigation, a crawler and a bare `curl` state no JSON preference and still get the HTML error page, as before.
+
+  For a client that wants JSON:
+
+  - The body a controller or an error handler produced is left as it is: the 422 of a validation error handler, a JSON 404, a 500 the controller reported.
+  - An error that nothing handled used to become the HTML page. It becomes `{ "error": "Internal Server Error" }` with the status the error handler chose. A client error that declares its own message keeps it (`409`, "That title is already taken."), and a server error never says more than "Internal Server Error", because a message can name a host or a table. The error is still logged, with its stack.
+  - A failing `@Page` route is answered the same way. Nothing about the route makes HTML the better answer for a client that asked for JSON, and nothing in the browser or the hydration code sends such a request. A page that renders still answers HTML, since a page has no other representation.
+
+  Errors raised at the adapter, before the kernel runs (a body that is not valid JSON, for example), are answered the same way by the change that follows this one.
+
+  The new tests boot a real mixed application with `createTestApp()` (the starter's controller, `@Validation()` and `ValidationError` handler, plus `@UseReact()` and two pages) and check status, `content-type` and body for a JSON client, a browser, a client with no preference and an XMLHttpRequest. To run them, this package now has `@stone-js/testing`, `@stone-js/validation`, `@stone-js/node-http-adapter` and `zod` as development dependencies, and its type check and test runner use the same decorator settings as a starter.
+
+- Updated dependencies [b42d056]
+- Updated dependencies [6e7d350]
+- Updated dependencies [6e7d350]
+- Updated dependencies [6e7d350]
+- Updated dependencies [6e7d350]
+- Updated dependencies [dbbe0bf]
+- Updated dependencies [dbbe0bf]
+- Updated dependencies [407f9ce]
+- Updated dependencies [7bf6614]
+  - @stone-js/cli@0.8.21
+  - @stone-js/router@0.8.21
+  - @stone-js/use-react-core@0.8.21
+  - @stone-js/use-view@0.8.21
+  - @stone-js/core@0.8.21
+  - @stone-js/browser-adapter@0.8.21
+  - @stone-js/browser-core@0.8.21
+  - @stone-js/filesystem@0.8.21
+  - @stone-js/http-core@0.8.21
+  - @stone-js/node-cli-adapter@0.8.21
+  - @stone-js/pipeline@0.8.21
+  - @stone-js/config@0.8.21
+
 ## 0.8.20
 
 ### Patch Changes

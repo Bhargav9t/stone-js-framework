@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.8.21
+
+### Patch Changes
+
+- e9335f1: fix(node-http-adapter,use-react): the address an application declares is the address that is bound, announced and crawled
+
+  Reported on the website, whose server declares `@NodeHttp({ default: true, url: 'http://127.0.0.1:8080' })`: the address "is not taken into account". The declaration itself was honoured (a built server bound exactly `127.0.0.1`), so the report is not about the blueprint. It is about what happens around the bound address, and three places did not follow it.
+
+  **`stone build --ssg` crawled `localhost` whatever the server declared.** The crawler took the port from the server's announcement and the host from `stone.adapter.url` in the CLI's own blueprint. The CLI never evaluates the application and its current adapter is the console one, so that value is always the default `http://localhost:8080`. A server bound to `127.0.0.1` was therefore crawled at `localhost:<port>`, which is `::1` first on an IPv6-first machine where nothing listens: the build failed with `fetch failed` against a healthy server. Measured on the website with `NODE_OPTIONS=--no-network-family-autoselection`, which removes the second chance on the other address family: `SSG failed to reach the SSR server at http://localhost:8123/blog`, and after the fix 138 routes pre-rendered against `127.0.0.1:8123`. The crawler now reads the whole announcement (scheme, host, port), through terminal colour codes, IPv6 brackets and a protocol-default port. The CLI default remains only as the fallback for a server that announces nothing.
+
+  **An IPv6 address could not be declared.** `new URL('http://[::1]:8080').hostname` is `[::1]`, and the brackets went to `server.listen`, which asked `getaddrinfo` to resolve a host called `[::1]`: the application died at start with `ENOTFOUND`. The same brackets kept `[::]` from being recognised as "every interface". `HOST=::` and `HOST=::1` were read and silently changed nothing, because a URL's `hostname` setter ignores an unbracketed IPv6 address.
+
+  **The announcement did not say where the server answers.** Port `0` ("any free port") was announced as `:0`. A server bound to `0.0.0.0` (what `PORT` alone selects) was announced as `localhost`, which is not reachable where `localhost` is `::1` first, since `0.0.0.0` answers IPv4 only: it now says `127.0.0.1`. And the scheme came from the URL rather than from `isSsl`, so a URL written `https:` on a plain server announced `https://`.
+
+  Not changed, by design: `stone dev` and `stone preview` for a React application run Vite's own servers, not the Node adapter, so `url` does not apply to them. They are configured under `vite.server` and `vite.preview` in `stone.config.mjs`. The README of the adapter now says so, next to the rules for where the server listens (a declaration wins, `PORT` and `HOST` apply only to the default).
+
+  Behavioural tests open real sockets (a declared IPv4 address, IPv6 literals, port 0, the wildcard, the scheme) and the crawl test runs a real server, a real child process and a real `fetch` with the second address family disabled. Each fails on the previous code.
+
+- e9335f1: fix(node-http-adapter,use-react): a declared url always wins, https means https, and a silent server can still be pre-rendered
+
+  Three anomalies left over from the declared-address work, each reproduced against the previous code and each now pinned by a test that opens real sockets.
+
+  **`PORT` overrode an explicit `url` that spelled the default.** The adapter told "declared" from "defaulted" by comparing the value with `http://localhost:8080`, so an application that wrote `url: 'http://localhost:8080'` said exactly what it meant and was overruled by `PORT` and `HOST` anyway. The default is no longer written in the blueprint: a `url` that is there is a declaration, whatever it spells, and the adapter resolves `http://localhost:8080` (and `PORT`, `HOST`) only when there is none. It holds on both paths (`@NodeHttp({ url })` and `blueprint.set('stone.adapter.url', ...)` in a configuration hook). The documented default does not change, and an application that declares nothing behaves as before: `PORT` alone still binds every interface. `url` is now typed optional on `NodeHttpAdapterAdapterConfig`, and `resolveListenUrl` takes `string | undefined` (`undefined` meaning nothing declared). A `url` written as `undefined` declares nothing, so `url: process.env.PUBLIC_URL` leaves the platform in charge where the variable is not set.
+
+  **An `https` url without `isSsl` served plain HTTP, silently.** Whoever followed the URL got a protocol error from a server that looked healthy, with nothing in any log. When `isSsl` is not set, an `https` URL now makes the server TLS if `server` holds the material for it (`key` and `cert`, a `pfx`, a `SNICallback` or a `secureContext`). Without that material the server stays plain HTTP, as before, because the URL may be the public address of a server behind a proxy that terminates TLS, and it logs one warning at start saying so and how to get HTTPS. An explicit `isSsl: false` with an `https` URL logs the same warning, and an explicit `isSsl` still decides in both directions. The announcement keeps saying the scheme the server really speaks.
+
+  **`printUrls: false` and `stone build --ssg`.** The adapter already kept its word when `printUrls` was `false` (a test now pins it). What broke was the build: it learns where to crawl from the announcement, so a silent application made it wait out its timeout and then crawl the CLI's own default `http://localhost:8080`, which is not where the application declared itself to be. The same happened to an application left at the default log level, which only shows errors, and so never printed the line at all. `stone build --ssg` now starts the server it crawls with `STONE_PRINT_URLS=true` in that process's environment, and the adapter writes the announcement to the standard output when it is asked that way, whatever `printUrls` and the log level say. Nothing else changes: the same application started any other way stays as silent as it was written. Checked end to end on a real application declaring `printUrls: false` and `url: 'http://127.0.0.1:0'` at the default log level: 307 ms, route pre-rendered against the address the server chose.
+
+  Behaviour an existing application can notice, and it is only these: an application that writes `url: 'http://localhost:8080'` (or any `getString('BASE_URL', 'http://localhost:8080')` fallback) is no longer moved by `PORT` and `HOST`, which is the point of declaring it; an application that wrote an `https` URL, left `isSsl` unset and put a key and a certificate in `server` now serves HTTPS instead of ignoring them.
+
+  Also in use-react, with no behaviour change: the lazy-pages generation asked the CLI whether the project is declarative once per export of every view, and each answer reads and parses the files of the application. The answer does not depend on the view or the export, so it is now asked once, and only when there is a view to read.
+
+  - @stone-js/core@0.8.21
+  - @stone-js/filesystem@0.8.21
+  - @stone-js/http-core@0.8.21
+  - @stone-js/config@0.8.21
+
 ## 0.8.20
 
 ### Patch Changes

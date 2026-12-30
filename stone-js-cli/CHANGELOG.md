@@ -1,5 +1,120 @@
 # Changelog
 
+## 0.8.21
+
+### Patch Changes
+
+- b42d056: fix(cli): `stone build` evaluates a lazily imported package before the application boots
+
+  The server artefact is one file, so a lazy `import('ws')` is inlined. Rollup places the inlined code after the entry, and the generated `server.mjs` awaits the application at the top level (`await stoneApp(...).run()`). An adapter or a driver that loads its package while the application boots (`ws` for `@stone-js/node-ws-adapter`, `ioredis` for the Redis drivers) therefore imported a module that had not been evaluated yet, and the application died with `TypeError: WebSocketServer is not a constructor` or `IORedis is not a constructor`. The only way out was to list the package in `rollup.bundle.external`.
+
+  A literal `import('package')` that the bundle contains now also makes that package a static dependency of the module that wrote it, so it is evaluated first. Nothing runs earlier than before in practice, since the inlined code always ran at startup, just too late. A package left external (listed in `external`, an optional peer the project did not install, a Node built-in), a relative import and a computed specifier are untouched.
+
+  The `external: ['ws', 'ioredis']` workaround is no longer needed. A project that keeps it still works.
+
+  The new tests bundle a real fixture with the CLI's own bundle configuration (a CommonJS package with an ESM facade, loaded lazily by a package that is marked side-effect free, as `ws` and the `@stone-js/*` packages are) and run the result with Node. Built the same way, an application that boots a `ws` server now completes a WebSocket handshake. The bundle of an application that has no lazy package is byte-identical to the one it had before.
+
+- 6e7d350: fix(cli): the build detects what a project declares, not which words its files contain
+
+  When `stone.config` and the command line say nothing, `stone build` reads the files under `app/` to decide how to build: declarative or imperative (`isDeclarative`), lazy views (`isLazyViews`) and client-side or server-side rendering (`isCSR`, `isSSR`, `inferRenderingStrategy`). Each of those was a text test, `content.includes('@StoneApp')` and the like, so a file that merely _mentioned_ a name decided for the whole project. A documentation page whose JSX shows `@StoneApp()` in a code sample, a comment that cites `@Routing`, a string or a template literal that spells `import ... from '@stone-js/browser-adapter'`: every one of them carries the words and declares nothing, and each could flip the detection. The worst of them, because client-side rendering is tested first: one page that quoted a single browser adapter import made a server-rendered application build as a single page application.
+
+  The three checks now read the file's syntax tree, as `declaresAppLevelDecorator` already does for the lazy pages check:
+
+  - **Declarative**: a class carries `@StoneApp`, and the file imports `@stone-js/core`.
+  - **Lazy views**: the file imports `@stone-js/router` and either a class carries `@Routing` or `routerBlueprint` is used as code.
+  - **Rendering**: the strategy comes from the modules the file imports. The browser adapter alone is client-side, next to another adapter it is server-side. Imports count in every form: `import`, `export ... from`, `import x = require('x')`, `import('x')`, `require('x')` and the `import('x')` of a type.
+
+  The same words in a string, a template, a comment, a JSX attribute or JSX text are never a declaration. An imperative project (`defineStoneApp(...)`, `routerBlueprint`, `browserAdapterBlueprint`) is recognised as before.
+
+  What an existing project can notice, and only when its `app/` folder holds a file that mentions these names without declaring them (a documentation page, a sample): that file no longer makes the project declarative, no longer turns lazy views on (the default configuration already turns them on, so that check only decides when `lazy` is left unset), and no longer makes it read as client-side or server-side rendered. The documentation site is the example: before its restructuring it read as both client-side and server-side rendered because of its pages, and it is now only server-side rendered, which is what it is.
+
+  Checked against everything this repository holds: 2,034 `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs` and `.mjsx` files, among them 38 application folders (the starters, the lab applications, the blog starters, the monorepo apps, the testing fixture and the documentation site). The 37 application entry files of the starters, the lab, the blog starters and the site keep the verdicts they had, and 37 of the 38 projects get the same four answers (lazy views, declarative, client-side, server-side). The 95 files whose verdict moves are all files that mention the names without declaring them (documentation pages, the JSDoc of decorators, strings in tests), and an independent reading, the old text rules applied to the output of `maskNonCode`, agrees with the new one on all 2,034. Two small things also change for real code: `@ StoneApp()` with a space after the arobase is now recognised, and a decorator on a method or a field is no longer taken for the application's declaration.
+
+  A file that does not parse keeps the text test it was always judged by. Files are parsed only when they contain the words in question, and a parsed file is remembered until its text changes, so detection costs close to what the text test did, even on a documentation site whose pages all mention these names.
+
+  `inferRenderingStrategy(content, fileName?)` takes an optional second argument, the file name, so a `.ts`, `.tsx` or `.jsx` file is parsed as what it is (default: TSX). `readSourceDeclarations(source, fileName)` and the `SourceDeclarations` type are new exports: they list the modules a file imports, the decorators of its classes and the identifiers it uses.
+
+- 6e7d350: fix(cli): a page that shows a decorator as text is not application configuration
+
+  With lazy views on, a `.tsx` or `.jsx` file that declares an app-level decorator (`@StoneApp`, `@Browser`, `@UseReact`, `@Configuration`, `@Provider`) must be loaded eagerly, and the build fails naming it when one is found. The check was a text scan: it blanked template literals and comments, then looked for a line that starts with one of those names. A documentation page whose JSX shows a sample as plain text, with a line starting `@StoneApp()` or `@Configuration()`, was flagged as declaring it, so the page was treated as application configuration and the static site build broke. The same went for a line inside a multi-line JSX attribute string or an ordinary string with a line continuation.
+
+  `declaresAppLevelDecorator` now parses the file and reads the decorators attached to classes. A declaration is an app-level decorator on a class declaration or a class expression, at any depth: `export class`, `export default class`, `export @StoneApp() class`, several decorators stacked on separate lines, arguments that span lines, a decorator on the same line as `class`. The same words in JSX text, a JSX attribute, a string, a template or a comment are never a declaration. A decorator on a method or a field is not one either.
+
+  Every file that the text scan recognised as a declaration is still recognised. Over the 1,822 `.ts`, `.tsx`, `.js` and `.mjs` files of this repository the two approaches agree on all of them. A file that cannot be parsed keeps the behaviour it always had: the text scan.
+
+  `declaresAppLevelDecorator` takes an optional second argument, the file name, so a `.ts`, `.tsx` or `.jsx` file is parsed as what it is; `checkAppLevelDecoratorsInTsx` passes it. `findClassDecoratorNames(source, fileName)` is new and lists the decorator names attached to a class.
+
+- 6e7d350: fix(use-react): excluded-module removal only rewrites code, never the text that mentions it
+
+  `removeImportsVitePlugin` removes the imports of the modules listed in `browser.excludedModules` and rewrites every use of what they imported (`Http.get()` becomes `{}`, `new Http()` becomes `{}`, a bare `Http` becomes `{}`). It did so with regular expressions over the raw source, so it also rewrote text that only _names_ a removed identifier: a string (`'see Http.get() for details'` turned into `'see {} for details'`), the text of a template literal, a comment, a regular expression, JSX text. A documentation page that shows code samples came out with its samples gutted, and a sample that included an `import ... from` line had that line deleted and every identifier it declared rewritten across the whole file.
+
+  The plugin now asks the parser what is code. Strings, the text of template literals (not the `${ ... }` expressions inside them, which are code and are still rewritten), regular expression bodies, comments and JSX text, attribute strings included, are set aside before the rewrite and put back, byte for byte, after it. Module specifiers stay readable to the rewrite, so the import and the dynamic `import('module')` are removed as before.
+
+  For code, the output is the one it always was. Over 920 real source files of this repository, each treating every `@stone-js/*`, `react`, `vite` and `node:` import as excluded, the output is identical to the previous implementation's once the text of strings, templates, comments and JSX is made neutral. One thing does change for code: a call whose string argument holds a `)` (`Http.get('/a)b')`) used to be cut at that parenthesis and left a stray `b')`. It is now replaced whole.
+
+  A file that does not parse is left as it is and a warning names it, rather than rewritten from a guess about what is code. A file that imports none of the excluded modules is not parsed at all.
+
+  `@stone-js/cli` gains `maskNonCode(source, fileName)`, which returns the source with everything that is not code replaced by placeholders, and a `restore` function that puts the text back. It is what the plugin uses, and a build plugin that rewrites source text can use it the same way. It reads the file with the `typescript` parser the CLI already depends on, so no dependency is added.
+
+- 6e7d350: fix(use-react): excluded-module removal reads every form of import, and the extent of every call, from the syntax tree
+
+  `removeImportsVitePlugin`, which removes the modules of `browser.excludedModules` from the browser bundle, found imports and calls with regular expressions over the source. Three shapes of code defeated them, and each one broke the browser build or the page at run time.
+
+  - **A namespace import crashed the plugin.** `import * as All from 'mod'` recorded the whole clause, `* as All`, as the name to rewrite, and the plugin threw `Invalid regular expression: /new\s+* as All.../`. The import is now removed and `All` is rewritten like any other removed name (`All.method()`, `All.value`, a bare `All`, `@All.Dec()`).
+  - **An aliased import left its uses behind.** `import { Another as Renamed } from 'mod'` recorded `Another`, so the import was deleted and `Renamed.create()` stayed, a ReferenceError in the browser. A name `Another` that the file never had was rewritten instead. The local name, `Renamed`, is now the one that is recorded and rewritten, and the name it was exported under is not touched. The same goes for `import Default, { A as B }`, `import Default, * as NS`, and a file with several import statements of the same module: the plugin kept only the names of the last named import, so the first one's uses stayed.
+  - **A dynamic import was cut at its first `)`.** `import('mod').then(() => {})` left `{} => {})`, a syntax error. The call and everything chained to it (`.then(...)`, `.catch(...)`, `.finally(...)`, `?.`, `.default`, parentheses) are now replaced whole by `{}`, the value the plugin gives any removed call. `await`, `return`, an assignment stay around it. Where a bare `{}` would be read as a block, the replacement is written to parse: `() => import('mod')` becomes `() => ({})`, and a statement that starts with it and goes on (`import('mod').then(a) || b()`) becomes `0, {} || b()`.
+
+  The same reading removes the forms the plugin used to leave in place: `import 'mod'` (a side-effect import), and `import Default, { A }` or `import Default, * as NS`, which the old pattern did not match. A bare `import('mod')` with nothing chained to it is replaced too, and a file that only has a dynamic import of a removed module is now rewritten. An `import type` is left alone, since it is erased with the types before the bundler sees it; `import { type X, Y }` is removed and `Y` rewritten, `X` is not.
+
+  Found on the way, in the same code, and fixed with it:
+
+  - A call whose arguments hold parentheses was cut at the first `)`, like the dynamic import: `Http.get(url(a(b)))` came out `{}))`, `new Http(opts(1))` came out `{})`, a decorator `@Dec({ a: f(1) })` left `)`. Calls are now replaced whole, and the parentheses are counted on code only (strings, templates, comments and JSX text are already set aside).
+  - A bare decorator (`@Dec`, no parentheses) of a removed module became `@{}`, a syntax error. It is removed like `@Dec()`.
+  - A name was also matched at the end of another one: `MyHttp.get()` became `My{}`, `$x.go()` became `${}`. A name is now matched as a whole identifier, `$` included, and a name that holds `$` no longer breaks the pattern.
+  - A module given as a string was used as a regular expression (`'a.b'` matched `aXb`), and one given as a `RegExp` had to match between two quotes. A string now names a module exactly, and a `RegExp` must match the whole name of the module.
+
+  Four more shapes produced code that did not parse, or rewrote a name that was not an import. They are fixed in the same reading:
+
+  - **A removed name used as a type came out as `{}<A, B>`.** `next: Next<A, B>`, `x: Removed`, `x as Removed`, `typeof Removed`, `ReturnType<typeof NS.make>`, `NS.Type<string>`: the whole type reference, type arguments included, is now `{}`. A removed name in an `implements` clause, or in the `extends` clause of an interface, is dropped (the clause goes when nothing is left, a comma goes with the name it followed). A class that `extends` a removed base keeps `extends {}`, as it always did. A plain import that is only used as a type stays harmless.
+  - **A removed call at the start of a statement left `{}` and a chain behind it.** `process\n  .on('exit', done)` came out `{}\n  .on('exit', done)`, which does not parse. The chain that hangs on the call now goes with it (`.on(...)`, `[i]`, `(...)`, `!`) and the statement becomes `{}`; when the statement goes on after the chain it becomes `0, {} || fallback()`, which cannot join the line before it. An arrow function whose body is such a call stays a function that returns a value. A statement that is the body of an `if`, an `else`, a `do` or a loop takes its own semicolon with it, so `if (a) x.go(); else y()` does not become `if (a) {}; else y()`.
+  - **A property or a method named like a removed import was rewritten.** With `join` imported from `node:path`, `list.join(',')` and `async join () {}` became `list.{}` and `async {} ()`. A name is now rewritten only where it is read: a property after a dot, a member or key in a declaration, a label, an enum member and the key of a destructuring pattern are not references, and a name that a parameter, a variable, a function, a class or a `catch` binding declares again around the use is another binding. A shorthand property `{ join }` does read the binding and becomes `{ join: {} }`. A JSX tag (`<Removed />`) is left as it is.
+  - **`export { X } from 'mod'`, `export { X }` of a removed name and `export * from 'mod'` were left alone or broken.** A re-export of a removed module and the export of a name a removed import brought in become `export const X = {}`, so a file that imports `X` from the barrel still builds and gets the same value a removed call gets. `export * from 'mod'` is dropped, a type-only export stays.
+
+  A rewrite that does not parse is never returned: the plugin warns and leaves the file as it was, as it does for a file that does not parse.
+
+  For code that holds none of these shapes, the output is what it always was, byte for byte: the plugin's characterization cases are untouched, apart from three pins that recorded the defects above (an aliased import, a dynamic import with `.then`, a mocked file). Over the 996 real source files of this repository that import a `@stone-js/*`, `react`, `vite` or `node:` module (each treated as excluded), the old plugin produced output that does not parse for 472 of them and the new one for none; 524 outputs differ, 472 of them from an old output that did not parse, 41 from valid to valid (an `implements {}` clause dropped, a `'../options/{}'` module path that the old pattern corrupted, an `import('x')` the old pattern missed) and 11 from a file left alone to a file with the re-export of a removed module replaced. None went from valid to invalid.
+
+  `@stone-js/cli` gains `removeModuleImports(source, fileName, isRemoved)`, which does all of the above on the syntax tree, and `parseSource`, the clean parse that `maskNonCode` and `findClassDecoratorNames` already shared. It reads the file with the `typescript` parser the CLI already depends on, so no dependency is added. It returns the source itself when there is nothing to remove, and `undefined` for a file that does not parse or whose rewrite would not.
+
+- 407f9ce: fix(create): a project scaffolded from the published starters has its .gitignore
+
+  `npm pack` never includes a `.gitignore`, wherever it sits in a package. The published `@stone-js/starters` and `@stone-js/blog-starters` tarballs therefore had none, and a project made with `npm create @stone-js` started without one. Its initial commit (`stone init` runs `git add .` after installing the dependencies) then contained the whole of `node_modules`: 11,620 files out of 11,627 for the basic service starter.
+
+  The two starter packages now stage each starter's `.gitignore` as `_gitignore` around a pack (`prepack` copies, `postpack` removes), and `materializeStarter` gives the file its name back, in place, for every starter including the nested ones of the monorepo starter. A starter linked from git or a local folder keeps its real `.gitignore`, which wins if both exist. A starter with no ignore file at all gets a safe default (`node_modules`, `dist`, `.stone`, `.env`, `coverage`, logs), so a project never starts without one.
+
+  The staged copies cannot leave the working tree dirty: `postpack` removes them, `prepack` clears any a failed pack left behind, and the repository's `.gitignore` lists `_gitignore`.
+
+  The new tests pack a starter package with the real `npm pack`, install the tarball, and scaffold a service starter, a React starter and a monorepo starter from what npm installed. Without the change the same tests fail with the missing `.gitignore`.
+
+- 7bf6614: fix(cli): `stone list` and a mistyped command return when the application has no console adapter
+
+  In an application that declares only an HTTP adapter (the official service starters, with or without any plugin installed), `stone list` never returned, and neither did `stone <anything it does not know>`. Both build the application and run `.stone/console.mjs`, an entry that asks for the console platform. When no declared adapter matches the platform asked for, the kernel keeps the application's only adapter (or its default one), so the entry started the application's HTTP server and waited on it for good. The React starters hang the same way, because their default adapter is the HTTP one.
+
+  The console entry now checks which adapter was selected. When it is not the console adapter, it behaves as a console with no commands would: `--help` (what `stone list` runs) prints that the application has no console adapter and how to add one, and exits 0; any other command prints the same reason and exits 1. Nothing of the application is started. An application that does declare a console adapter is unchanged. The kernel's choice of adapter is untouched, so an application that relies on the default adapter keeps it everywhere else.
+
+  The CLI's own entry (`consoleIndexFile`) and the React one (`reactConsoleEntryPointTemplate`) carry the same check. A project whose sources have not changed since the last run keeps the `.stone/console.mjs` generated by the previous version until `stone cache-clear` or the next change to its sources.
+
+  The new tests run the entry as the CLI generates it, next to a real application with real adapters, with a deadline on the process: an HTTP-only application, a mistyped command, and an application with a console adapter and a command of its own (which must still list and run). The React entry is built by Vite, as `stone list` builds it, then run. Before the change the first two hung until the deadline (or crashed in the browser adapter, for the React fixture).
+
+- Updated dependencies [dbbe0bf]
+- Updated dependencies [dbbe0bf]
+  - @stone-js/router@0.8.21
+  - @stone-js/core@0.8.21
+  - @stone-js/filesystem@0.8.21
+  - @stone-js/node-cli-adapter@0.8.21
+  - @stone-js/pipeline@0.8.21
+  - @stone-js/config@0.8.21
+
 ## 0.8.20
 
 ### Patch Changes
